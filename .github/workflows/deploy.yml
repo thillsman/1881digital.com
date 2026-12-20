@@ -1,27 +1,58 @@
-name: Deploy to FTP
+# Created by Tyler Hillsman on 12/19/26.
+name: Deploy 1881 Digital
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: 1881-production
+  queue: max
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://1881digital.com/
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Deploy to FTP
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          local-dir: ./
-          server-dir: ./1881digital.com/public/
-          exclude: |
-            **/.git*
-            **/.git*/**
-            **/README.md
+          persist-credentials: false
+      - name: Publish index.html via SFTP and verify HTTPS
+        env:
+          SFTP_USERNAME: ${{ secrets.SFTP_USERNAME }}
+          SFTP_PASSWORD: ${{ secrets.SFTP_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${SFTP_USERNAME:?Missing SFTP_USERNAME}" "${SFTP_PASSWORD:?Missing SFTP_PASSWORD}"
+          test -s index.html
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          # Pin the DreamHost key verified during the original SFTP deployment.
+          echo 'tylerhillsman.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINSjtnYPsHVEGoWMP6M8quXy+4OmnZmW8qmoJ7jQND0p' > "$work/known_hosts"
+          export SSH_ASKPASS="$work/askpass" SSH_ASKPASS_REQUIRE=force
+          cat > "$SSH_ASKPASS" <<'ASK'
+          #!/bin/sh
+          printf '%s\n' "$SFTP_PASSWORD"
+          ASK
+          chmod 700 "$SSH_ASKPASS"
+          sftp -o BatchMode=no -o PreferredAuthentications=password -o NumberOfPasswordPrompts=1 \
+            -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" \
+            -b - "$SFTP_USERNAME@tylerhillsman.com" <<SFTP
+          cd 1881digital.com/public
+          put index.html .index-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tmp
+          rename .index-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tmp index.html
+          SFTP
+          unset SFTP_PASSWORD SFTP_USERNAME
+          curl --fail --silent --show-error --retry 3 --max-time 45 --compressed \
+            "https://1881digital.com/?deploy=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -o "$work/live.html"
+          cmp index.html "$work/live.html"
+          sha256sum index.html
